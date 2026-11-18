@@ -1,0 +1,31 @@
+name: Robô Betel Frota
+
+on:
+  repository_dispatch:
+    types: [enviar, parear]
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: "enviar ou parear"
+        default: "enviar"
+
+concurrency:
+  group: robo-whatsapp
+  cancel-in-progress: false
+
+jobs:
+  robo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: node robo.js
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          MODO: ${{ github.event.action || inputs.modo || 'enviar' }}
