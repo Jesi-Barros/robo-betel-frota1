@@ -1,0 +1,200 @@
+// Robô de WhatsApp do Betel Frota (aviso diário das demandas).
+// Roda no GitHub Actions quando o Supabase chama: envia a fila com calma e desliga.
+// MODO=parear  gera o código de 8 letras para conectar o celular do robô
+// MODO=enviar  envia as mensagens pendentes da tabela robo_mensagens
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers } from '@whiskeysockets/baileys';
+import pino from 'pino';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+const URL_ = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
+const KEY = process.env.SUPABASE_KEY || '';
+const MODO = process.env.MODO === 'parear' ? 'parear' : 'enviar';
+const DIR = 'sessao';
+if (!URL_ || !KEY) { console.error('Faltam os segredos SUPABASE_URL e SUPABASE_SECRET_KEY no GitHub.'); process.exit(1); }
+
+const H = { apikey: KEY, 'Content-Type': 'application/json' };
+if (KEY.startsWith('eyJ')) H.Authorization = 'Bearer ' + KEY;   // chave antiga service_role
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const entre = (a, b) => Math.round(a + Math.random() * (b - a));
+const agora = () => new Date().toISOString();
+const log = (...a) => console.log(new Date().toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo' }), ...a);
+const mascara = (t) => String(t).slice(0, 4) + '*****' + String(t).slice(-2);
+
+async function api(method, p, body, prefer = 'return=representation') {
+  const r = await fetch(`${URL_}/rest/v1/${p}`, { method, headers: { ...H, Prefer: prefer }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const t = await r.text();
+  if (!r.ok) throw new Error(`${method} ${p.split('?')[0]}: ${r.status} ${t.slice(0, 200)}`);
+  return t ? JSON.parse(t) : null;
+}
+const upsert = (tab, rows, conflito) => api('POST', `${tab}?on_conflict=${conflito}`, rows, 'resolution=merge-duplicates,return=minimal');
+const setStatus = (chave, valor) => upsert('robo_status', [{ chave, valor: valor == null ? null : String(valor), atualizado_em: agora() }], 'chave').catch((e) => log('aviso:', e.message));
+const getStatus = async (chave) => (await api('GET', `robo_status?chave=eq.${chave}&select=valor`))[0]?.valor || null;
+const patchMsg = (id, campos) => api('PATCH', `robo_mensagens?id=eq.${id}`, campos, 'return=minimal');
+
+// ---------- sessão guardada no Supabase ----------
+async function baixarSessao() {
+  await fs.rm(DIR, { recursive: true, force: true });
+  await fs.mkdir(DIR, { recursive: true });
+  const rows = await api('GET', 'robo_sessao?select=arquivo,conteudo');
+  for (const r of rows) await fs.writeFile(path.join(DIR, r.arquivo), r.conteudo);
+  return rows.length;
+}
+let filaSalvar = Promise.resolve(), timerSalvar = null;
+function salvarSessao() {
+  filaSalvar = filaSalvar.then(async () => {
+    const arquivos = await fs.readdir(DIR).catch(() => []);
+    const rows = [];
+    for (const f of arquivos) rows.push({ arquivo: f, conteudo: await fs.readFile(path.join(DIR, f), 'utf8'), atualizado_em: agora() });
+    for (let i = 0; i < rows.length; i += 200) await upsert('robo_sessao', rows.slice(i, i + 200), 'arquivo');
+  }).catch((e) => log('erro ao salvar sessão:', e.message));
+  return filaSalvar;
+}
+function agendarSalvar() { clearTimeout(timerSalvar); timerSalvar = setTimeout(salvarSessao, 1500); }
+async function limparSessaoAntiga() {
+  const arquivos = await fs.readdir(DIR).catch(() => []);
+  if (!arquivos.length) return;
+  const lista = arquivos.map((a) => `"${a.replace(/"/g, '')}"`).join(',');
+  await api('DELETE', `robo_sessao?arquivo=not.in.(${encodeURIComponent(lista)})`, undefined, 'return=minimal').catch((e) => log('aviso:', e.message));
+}
+const apagarSessao = () => api('DELETE', 'robo_sessao?arquivo=neq.__x__', undefined, 'return=minimal');
+
+// ---------- reenvio para quem não conseguiu abrir ("Aguardando mensagem") ----------
+const enviadasMem = new Map();
+const cacheTentativas = (() => { const m = new Map(); return { get: (k) => m.get(k), set: (k, v) => { m.set(k, v); }, del: (k) => { m.delete(k); }, flushAll: () => m.clear() }; })();
+async function getMessage(key) {
+  const t = enviadasMem.get(key?.id);
+  if (t) return { conversation: t };
+  try {
+    const r = (await api('GET', `robo_mensagens?wa_id=eq.${encodeURIComponent(key?.id || '')}&select=texto`))[0];
+    if (r) return { conversation: r.texto };
+  } catch {}
+  return undefined;
+}
+
+// ---------- conexão ----------
+let sock, aberto = false, encerrando = false, saiu = false, conectou = false;
+async function conectar() {
+  const { state, saveCreds } = await useMultiFileAuthState(DIR);
+  const setKeys = state.keys.set.bind(state.keys);
+  state.keys.set = async (dados) => { await setKeys(dados); agendarSalvar(); };
+  let version; try { ({ version } = await fetchLatestBaileysVersion()); } catch {}
+  sock = makeWASocket({
+    auth: state, version, logger: pino({ level: 'silent' }), browser: Browsers.ubuntu('Chrome'),
+    markOnlineOnConnect: false, syncFullHistory: false, printQRInTerminal: false,
+    getMessage, msgRetryCounterCache: cacheTentativas,
+  });
+  sock.ev.on('creds.update', async () => { await saveCreds(); agendarSalvar(); });
+  sock.ev.on('connection.update', (u) => {
+    if (u.connection === 'open') { aberto = true; conectou = true; log('WhatsApp conectado.'); }
+    if (u.connection === 'close') {
+      aberto = false;
+      const cod = u.lastDisconnect?.error?.output?.statusCode;
+      if (cod === DisconnectReason.loggedOut) { saiu = true; log('O WhatsApp desconectou o robô (saiu da conta).'); return; }
+      if (!encerrando) { log('Conexão caiu (código', cod, '). Reconectando…'); setTimeout(() => conectar().catch((e) => log('erro:', e.message)), 2500); }
+    }
+  });
+  return state;
+}
+async function esperarAberto(ms) {
+  const fim = Date.now() + ms;
+  while (Date.now() < fim) { if (aberto || saiu) return aberto; await sleep(500); }
+  return aberto;
+}
+async function encerrar(codigo = 0) {
+  encerrando = true;
+  clearTimeout(timerSalvar);
+  if (conectou) { await salvarSessao(); await limparSessaoAntiga(); }
+  try { sock?.end?.(undefined); } catch {}
+  await sleep(500);
+  process.exit(codigo);
+}
+
+// ---------- parear: gera o código para digitar no celular do robô ----------
+async function parear() {
+  const numero = (await getStatus('numero') || '').replace(/\D/g, '');
+  if (!numero) { await setStatus('situacao', 'informe o número do robô no app'); return encerrar(1); }
+  await apagarSessao().catch(() => {});
+  await fs.rm(DIR, { recursive: true, force: true }); await fs.mkdir(DIR, { recursive: true });
+  await setStatus('situacao', 'gerando código…');
+  const state = await conectar();
+  await sleep(4000);
+  if (!state.creds.registered) {
+    const codigo = await sock.requestPairingCode(numero);
+    const bonito = codigo?.length === 8 ? codigo.slice(0, 4) + '-' + codigo.slice(4) : codigo;
+    log('Código gerado para', mascara(numero), ':', bonito);
+    await setStatus('codigo', bonito);
+    await setStatus('situacao', 'digite o código no celular do robô');
+  }
+  // espera a pessoa digitar o código (até 5 min); o WhatsApp reinicia a conexão uma vez depois disso
+  const fim = Date.now() + 5 * 60e3;
+  while (Date.now() < fim && !(conectou && aberto) && !saiu) await sleep(1000);
+  if (conectou) {
+    log('Número conectado. Sincronizando as chaves…');
+    await sleep(25000);
+    await setStatus('codigo', null);
+    await setStatus('situacao', 'conectado');
+    await setStatus('conectado_em', agora());
+    return encerrar(0);
+  }
+  await setStatus('codigo', null);
+  await setStatus('situacao', 'o código expirou: gere outro');
+  return encerrar(1);
+}
+
+// ---------- enviar a fila ----------
+async function enviar() {
+  const n = await baixarSessao();
+  if (!n) { await setStatus('situacao', 'desconectado: conecte o número do robô'); log('Sem sessão salva.'); return encerrar(1); }
+  await conectar();
+  if (!(await esperarAberto(90e3))) {
+    if (saiu) { await apagarSessao().catch(() => {}); await setStatus('situacao', 'desconectado: conecte o número do robô de novo'); }
+    else await setStatus('situacao', 'não conseguiu conectar: tente de novo mais tarde');
+    return encerrar(1);
+  }
+  await setStatus('situacao', 'conectado');
+  await sleep(entre(4000, 8000));   // espera a conexão assentar antes de mandar
+
+  let enviadas = 0, erros = 0; const inicio = Date.now();
+  for (let i = 0; i < 300; i++) {
+    if (Date.now() - inicio > 28 * 60e3) { log('Tempo da rodada esgotado; o restante fica para a próxima.'); break; }
+    if (!aberto) { if (!(await esperarAberto(60e3))) break; }
+    const m = (await api('GET', 'robo_mensagens?status=eq.pendente&order=id.asc&limit=1&select=*'))[0];
+    if (!m) break;
+    // aviso velho (ex.: robô ficou parado) não vale mais: cancela em vez de mandar atrasado
+    if (Date.now() - new Date(m.criado_em).getTime() > 12 * 3600e3) { await patchMsg(m.id, { status: 'cancelado', erro: 'ficou mais de 12 h na fila' }); continue; }
+    // reserva a mensagem (só se ainda estiver pendente)
+    const pega = await api('PATCH', `robo_mensagens?id=eq.${m.id}&status=eq.pendente`, { status: 'enviando', tentativas: m.tentativas + 1 });
+    if (!pega?.length) continue;
+    try {
+      const fone = String(m.telefone).replace(/\D/g, '');
+      const [w] = await sock.onWhatsApp(fone);
+      if (!w?.exists) { await patchMsg(m.id, { status: 'erro', erro: 'número sem WhatsApp' }); erros++; continue; }
+      await sock.presenceSubscribe(w.jid).catch(() => {});
+      await sock.sendPresenceUpdate('composing', w.jid).catch(() => {});
+      await sleep(Math.min(9000, 2500 + m.texto.length * 8));   // "digitando…" proporcional ao tamanho
+      const res = await sock.sendMessage(w.jid, { text: m.texto });
+      const waId = res?.key?.id || null;
+      if (waId) enviadasMem.set(waId, m.texto);
+      await sock.sendPresenceUpdate('paused', w.jid).catch(() => {});
+      await patchMsg(m.id, { status: 'enviado', enviado_em: agora(), erro: null, wa_id: waId });
+      enviadas++; log(`Enviada #${m.id} para ${mascara(fone)}.`);
+    } catch (e) {
+      erros++; log(`Erro na #${m.id}:`, e.message);
+      await patchMsg(m.id, { status: m.tentativas + 1 >= 3 ? 'erro' : 'pendente', erro: String(e.message).slice(0, 300) }).catch(() => {});
+    }
+    await sleep(entre(15000, 35000));   // intervalo entre mensagens, como uma pessoa
+  }
+  log(`Fim: ${enviadas} enviada(s), ${erros} com erro.`);
+  if (enviadas) await setStatus('ultimo_envio', agora());
+  // fica online mais um pouco para atender pedidos de reenvio de quem não conseguiu abrir
+  log('Aguardando confirmações de entrega…');
+  await sleep(enviadas ? 45000 : 5000);
+  return encerrar(0);
+}
+
+(async () => {
+  log('Robô Betel Frota · modo', MODO);
+  try { MODO === 'parear' ? await parear() : await enviar(); }
+  catch (e) { log('Falhou:', e.message); await setStatus('situacao', 'erro: ' + String(e.message).slice(0, 120)); await encerrar(1); }
+})();

@@ -1,0 +1,13 @@
+{
+  "name": "robo-betel-frota",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Robô de WhatsApp do Betel Frota (aviso diário das demandas)",
+  "main": "robo.js",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@whiskeysockets/baileys": "7.0.0-rc14",
+    "pino": "^9.0.0"
+  }
+}
