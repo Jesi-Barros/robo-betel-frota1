@@ -138,7 +138,8 @@ async function parear() {
     await setStatus('codigo', null);
     await setStatus('situacao', 'conectado');
     await setStatus('conectado_em', agora());
-    return encerrar(0);
+    log('Enviando o que ficou na fila…');
+    return fila();
   }
   await setStatus('codigo', null);
   await setStatus('situacao', 'o código expirou: gere outro');
@@ -157,7 +158,11 @@ async function enviar() {
   }
   await setStatus('situacao', 'conectado');
   await sleep(entre(4000, 8000));   // espera a conexão assentar antes de mandar
+  return fila();
+}
 
+// envia o que estiver pendente (usado também logo depois de conectar o número)
+async function fila() {
   let enviadas = 0, erros = 0; const inicio = Date.now();
   for (let i = 0; i < 300; i++) {
     if (Date.now() - inicio > 28 * 60e3) { log('Tempo da rodada esgotado; o restante fica para a próxima.'); break; }
