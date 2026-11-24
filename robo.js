@@ -133,8 +133,10 @@ async function parear() {
   const fim = Date.now() + 5 * 60e3;
   while (Date.now() < fim && !(conectou && aberto) && !saiu) await sleep(1000);
   if (conectou) {
-    log('Número conectado. Sincronizando as chaves…');
-    await sleep(25000);
+    log('Número conectado. Sincronizando com o celular (1 minuto)…');
+    await salvarSessao();
+    await sleep(60000);   // o primeiro sincronismo precisa terminar, senão o celular derruba o aparelho conectado
+    await salvarSessao();
     await setStatus('codigo', null);
     await setStatus('situacao', 'conectado');
     await setStatus('conectado_em', agora());
