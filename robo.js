@@ -73,7 +73,7 @@ async function getMessage(key) {
 }
 
 // ---------- conexão ----------
-let sock, aberto = false, encerrando = false, saiu = false, conectou = false;
+let sock, aberto = false, encerrando = false, saiu = false, conectou = false, sessaoPerdida = false;
 async function conectar() {
   const { state, saveCreds } = await useMultiFileAuthState(DIR);
   const setKeys = state.keys.set.bind(state.keys);
@@ -86,6 +86,9 @@ async function conectar() {
   });
   sock.ev.on('creds.update', async () => { await saveCreds(); agendarSalvar(); });
   sock.ev.on('connection.update', (u) => {
+    if (u.connection && u.connection !== 'open') log('Conexão:', u.connection);
+    // no modo enviar, pedir QR quer dizer que a sessão salva não vale mais: precisa conectar o número de novo
+    if (u.qr && MODO === 'enviar' && !sessaoPerdida) { sessaoPerdida = true; log('A sessão salva não vale mais (o WhatsApp pediu para conectar de novo).'); }
     if (u.connection === 'open') { aberto = true; conectou = true; log('WhatsApp conectado.'); }
     if (u.connection === 'close') {
       aberto = false;
@@ -98,7 +101,7 @@ async function conectar() {
 }
 async function esperarAberto(ms) {
   const fim = Date.now() + ms;
-  while (Date.now() < fim) { if (aberto || saiu) return aberto; await sleep(500); }
+  while (Date.now() < fim) { if (aberto || saiu || sessaoPerdida) return aberto; await sleep(500); }
   return aberto;
 }
 async function encerrar(codigo = 0) {
@@ -148,8 +151,8 @@ async function enviar() {
   if (!n) { await setStatus('situacao', 'desconectado: conecte o número do robô'); log('Sem sessão salva.'); return encerrar(1); }
   await conectar();
   if (!(await esperarAberto(90e3))) {
-    if (saiu) { await apagarSessao().catch(() => {}); await setStatus('situacao', 'desconectado: conecte o número do robô de novo'); }
-    else await setStatus('situacao', 'não conseguiu conectar: tente de novo mais tarde');
+    if (saiu || sessaoPerdida) { await apagarSessao().catch(() => {}); await setStatus('situacao', 'desconectado: conecte o número do robô de novo'); log('Robô desconectado: é preciso tocar em "Conectar o número" no app.'); }
+    else { await setStatus('situacao', 'não conseguiu conectar ao WhatsApp: confira se o celular do robô está ligado e com internet'); log('Não conseguiu abrir a conexão com o WhatsApp em 90 s.'); }
     return encerrar(1);
   }
   await setStatus('situacao', 'conectado');
