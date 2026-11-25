@@ -202,7 +202,9 @@ async function fila() {
   for (let i = 0; i < 300; i++) {
     if (Date.now() - inicio > 28 * 60e3) { log('Tempo da rodada esgotado; o restante fica para a próxima.'); break; }
     if (!aberto) { if (!(await esperarAberto(60e3))) break; }
-    const m = (await api('GET', 'robo_mensagens?status=eq.pendente&order=id.asc&limit=1&select=*'))[0];
+    // mensagens do próprio Frota (código de viagem, avisos) saem antes das que vêm de outros sistemas
+    const m = (await api('GET', 'robo_mensagens?status=eq.pendente&tipo=not.like.externo:*&order=id.asc&limit=1&select=*'))[0]
+           || (await api('GET', 'robo_mensagens?status=eq.pendente&order=id.asc&limit=1&select=*'))[0];
     if (!m) break;
     // aviso velho (ex.: robô ficou parado) não vale mais: cancela em vez de mandar atrasado
     if (Date.now() - new Date(m.criado_em).getTime() > 12 * 3600e3) { await patchMsg(m.id, { status: 'cancelado', erro: 'ficou mais de 12 h na fila' }); continue; }
