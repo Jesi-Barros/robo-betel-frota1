@@ -18,7 +18,8 @@ if (KEY.startsWith('eyJ')) H.Authorization = 'Bearer ' + KEY;   // chave antiga 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const entre = (a, b) => Math.round(a + Math.random() * (b - a));
 const agora = () => new Date().toISOString();
-const log = (...a) => console.log(new Date().toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo' }), ...a);
+const LOGS = [];
+const log = (...a) => { const h = new Date().toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo' }); console.log(h, ...a); LOGS.push(h + ' ' + a.join(' ')); if (LOGS.length > 60) LOGS.shift(); };
 const mascara = (t) => String(t).slice(0, 4) + '*****' + String(t).slice(-2);
 
 async function api(method, p, body, prefer = 'return=representation') {
@@ -33,12 +34,25 @@ const getStatus = async (chave) => (await api('GET', `robo_status?chave=eq.${cha
 const patchMsg = (id, campos) => api('PATCH', `robo_mensagens?id=eq.${id}`, campos, 'return=minimal');
 
 // ---------- sessão guardada no Supabase ----------
+// o Supabase devolve no máximo 1000 linhas por vez: a sessão passa disso (chaves),
+// então busca em páginas. Sem isso o creds.json ficava de fora e o WhatsApp pedia para conectar de novo.
+async function todasLinhas(select) {
+  const todas = [];
+  for (let de = 0; ; de += 500) {
+    const pg = await api('GET', `robo_sessao?select=${select}&order=arquivo.asc&limit=500&offset=${de}`);
+    todas.push(...pg);
+    if (pg.length < 500) break;
+  }
+  return todas;
+}
 async function baixarSessao() {
   await fs.rm(DIR, { recursive: true, force: true });
   await fs.mkdir(DIR, { recursive: true });
-  const rows = await api('GET', 'robo_sessao?select=arquivo,conteudo');
+  const rows = await todasLinhas('arquivo,conteudo');
   for (const r of rows) await fs.writeFile(path.join(DIR, r.arquivo), r.conteudo);
-  return rows.length;
+  const temCreds = rows.some((r) => r.arquivo === 'creds.json');
+  log(`Sessão baixada: ${rows.length} arquivo(s)${temCreds ? '' : ' (sem creds.json!)'}.`);
+  return temCreds ? rows.length : 0;
 }
 let filaSalvar = Promise.resolve(), timerSalvar = null;
 function salvarSessao() {
@@ -51,11 +65,17 @@ function salvarSessao() {
   return filaSalvar;
 }
 function agendarSalvar() { clearTimeout(timerSalvar); timerSalvar = setTimeout(salvarSessao, 1500); }
+// apaga do banco só os arquivos que não existem mais aqui (em lotes pequenos, para não estourar o endereço)
 async function limparSessaoAntiga() {
-  const arquivos = await fs.readdir(DIR).catch(() => []);
-  if (!arquivos.length) return;
-  const lista = arquivos.map((a) => `"${a.replace(/"/g, '')}"`).join(',');
-  await api('DELETE', `robo_sessao?arquivo=not.in.(${encodeURIComponent(lista)})`, undefined, 'return=minimal').catch((e) => log('aviso:', e.message));
+  try {
+    const locais = new Set(await fs.readdir(DIR).catch(() => []));
+    if (!locais.has('creds.json')) return;   // nunca limpa sem ter a sessão completa aqui
+    const velhos = (await todasLinhas('arquivo')).map((r) => r.arquivo).filter((a) => !locais.has(a));
+    for (let i = 0; i < velhos.length; i += 80) {
+      const lista = velhos.slice(i, i + 80).map((a) => `"${a.replace(/"/g, '')}"`).join(',');
+      await api('DELETE', `robo_sessao?arquivo=in.(${encodeURIComponent(lista)})`, undefined, 'return=minimal');
+    }
+  } catch (e) { log('aviso ao limpar sessão:', e.message); }
 }
 const apagarSessao = () => api('DELETE', 'robo_sessao?arquivo=neq.__x__', undefined, 'return=minimal');
 
@@ -93,7 +113,9 @@ async function conectar() {
     if (u.connection === 'close') {
       aberto = false;
       const cod = u.lastDisconnect?.error?.output?.statusCode;
-      if (cod === DisconnectReason.loggedOut) { saiu = true; log('O WhatsApp desconectou o robô (saiu da conta).'); return; }
+      const motivo = [cod, u.lastDisconnect?.error?.message, JSON.stringify(u.lastDisconnect?.error?.data || '')].join(' · ').slice(0, 400);
+      setStatus('ultimo_erro', new Date().toISOString() + ' · ' + motivo);
+      if (cod === DisconnectReason.loggedOut) { saiu = true; log('O WhatsApp recusou a sessão (401):', motivo); return; }
       if (!encerrando) { log('Conexão caiu (código', cod, '). Reconectando…'); setTimeout(() => conectar().catch((e) => log('erro:', e.message)), 2500); }
     }
   });
@@ -107,9 +129,10 @@ async function esperarAberto(ms) {
 async function encerrar(codigo = 0) {
   encerrando = true;
   clearTimeout(timerSalvar);
-  if (conectou) { await salvarSessao(); await limparSessaoAntiga(); }
   try { sock?.end?.(undefined); } catch {}
-  await sleep(500);
+  await sleep(1500);   // deixa o Baileys gravar as últimas chaves antes de salvar
+  if (conectou && !saiu) { await salvarSessao(); await limparSessaoAntiga(); }
+  await setStatus('ultima_rodada', LOGS.join('\n'));
   process.exit(codigo);
 }
 
@@ -153,8 +176,18 @@ async function enviar() {
   const n = await baixarSessao();
   if (!n) { await setStatus('situacao', 'desconectado: conecte o número do robô'); log('Sem sessão salva.'); return encerrar(1); }
   await conectar();
-  if (!(await esperarAberto(90e3))) {
-    if (saiu || sessaoPerdida) { await apagarSessao().catch(() => {}); await setStatus('situacao', 'desconectado: conecte o número do robô de novo'); log('Robô desconectado: é preciso tocar em "Conectar o número" no app.'); }
+  let ok = await esperarAberto(90e3);
+  if (!ok && (saiu || sessaoPerdida)) {
+    // às vezes o WhatsApp recusa só aquela tentativa: espera e tenta de novo com a mesma sessão
+    log('Recusou a sessão. Nova tentativa em 40 s…');
+    encerrando = true; try { sock?.end?.(undefined); } catch {} await sleep(40000);
+    encerrando = false; saiu = false; sessaoPerdida = false; aberto = false;
+    await baixarSessao(); await conectar();
+    ok = await esperarAberto(90e3);
+  }
+  if (!ok) {
+    // a sessão fica guardada (só é trocada quando alguém toca em "Conectar o número")
+    if (saiu || sessaoPerdida) { await setStatus('situacao', 'desconectado: conecte o número do robô de novo'); log('Robô desconectado: é preciso tocar em "Conectar o número" no app.'); }
     else { await setStatus('situacao', 'não conseguiu conectar ao WhatsApp: confira se o celular do robô está ligado e com internet'); log('Não conseguiu abrir a conexão com o WhatsApp em 90 s.'); }
     return encerrar(1);
   }
