@@ -197,14 +197,23 @@ async function enviar() {
 }
 
 // envia o que estiver pendente (usado também logo depois de conectar o número)
+// janela permitida para mensagens dos obreiros: 05:50 até 22:29 em America/Sao_Paulo
+function horaObreiros() {
+  const [h, mi] = new Date().toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo', hour12: false }).split(':').map(Number);
+  const t = h * 60 + mi;
+  return t >= 5 * 60 + 50 && t < 22 * 60 + 30;
+}
+
 async function fila() {
   let enviadas = 0, erros = 0; const inicio = Date.now();
   for (let i = 0; i < 300; i++) {
     if (Date.now() - inicio > 28 * 60e3) { log('Tempo da rodada esgotado; o restante fica para a próxima.'); break; }
     if (!aberto) { if (!(await esperarAberto(60e3))) break; }
-    // mensagens do próprio Frota (código de viagem, avisos) saem antes das que vêm de outros sistemas
+    // prioridade: 1) logística (código de viagem, avisos)  2) outros sistemas (agenda, portal)  3) obreiros
+    // obreiros só entre 05h50 e 22h30 (horário de Brasília); fora disso ficam na fila
     const m = (await api('GET', 'robo_mensagens?status=eq.pendente&tipo=not.like.externo:*&order=id.asc&limit=1&select=*'))[0]
-           || (await api('GET', 'robo_mensagens?status=eq.pendente&order=id.asc&limit=1&select=*'))[0];
+           || (await api('GET', 'robo_mensagens?status=eq.pendente&tipo=like.externo:*&tipo=neq.externo:obreiros&order=id.asc&limit=1&select=*'))[0]
+           || (horaObreiros() ? (await api('GET', 'robo_mensagens?status=eq.pendente&tipo=eq.externo:obreiros&order=id.asc&limit=1&select=*'))[0] : null);
     if (!m) break;
     // aviso velho (ex.: robô ficou parado) não vale mais: cancela em vez de mandar atrasado
     if (Date.now() - new Date(m.criado_em).getTime() > 12 * 3600e3) { await patchMsg(m.id, { status: 'cancelado', erro: 'ficou mais de 12 h na fila' }); continue; }
