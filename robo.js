@@ -214,10 +214,11 @@ async function fila() {
   for (let i = 0; i < 300; i++) {
     if (Date.now() - inicio > 28 * 60e3) { log('Tempo da rodada esgotado; o restante fica para a próxima.'); break; }
     if (!aberto) { if (!(await esperarAberto(60e3))) break; }
-    // prioridade: 1) logística (código de viagem, avisos)  2) agenda, portal  3) qualidade  4) obreiros
+    // prioridade: 1) logística (código de viagem, avisos)  2) agenda, portal, layouts  3) financeiro  4) qualidade  5) obreiros
     // qualidade e obreiros só entre 05h50 e 22h30 (horário de Brasília); fora disso ficam na fila
     const m = (await api('GET', 'robo_mensagens?status=eq.pendente&tipo=not.like.externo:*&order=id.asc&limit=1&select=*'))[0]
-           || (await api('GET', 'robo_mensagens?status=eq.pendente&tipo=like.externo:*&tipo=not.in.(%22externo:obreiros%22,%22externo:qualidade%22)&order=id.asc&limit=1&select=*'))[0]
+           || (await api('GET', 'robo_mensagens?status=eq.pendente&tipo=like.externo:*&tipo=not.in.(%22externo:obreiros%22,%22externo:qualidade%22,%22externo:financeiro%22)&order=id.asc&limit=1&select=*'))[0]
+           || (await api('GET', 'robo_mensagens?status=eq.pendente&tipo=eq.externo:financeiro&order=id.asc&limit=1&select=*'))[0]
            || (horaObreiros() ? (await api('GET', 'robo_mensagens?status=eq.pendente&tipo=eq.externo:qualidade&order=id.asc&limit=1&select=*'))[0] : null)
            || (horaObreiros() ? (await api('GET', 'robo_mensagens?status=eq.pendente&tipo=eq.externo:obreiros&order=id.asc&limit=1&select=*'))[0] : null);
     if (!m) break;
