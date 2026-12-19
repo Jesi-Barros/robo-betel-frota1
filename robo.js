@@ -198,6 +198,7 @@ async function enviar() {
   }
   await setStatus('situacao', 'conectado');
   await sleep(entre(4000, 8000));   // espera a conexão assentar antes de mandar
+  await salvarGrupos();
   return fila();
 }
 
@@ -207,6 +208,16 @@ function horaObreiros() {
   const [h, mi] = new Date().toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo', hour12: false }).split(':').map(Number);
   const t = h * 60 + mi;
   return t >= 5 * 60 + 50 && t < 22 * 60 + 30;
+}
+
+// guarda a lista de grupos em que o robô está (id + nome), para os sistemas escolherem o grupo de destino
+async function salvarGrupos() {
+  try {
+    const g = await sock.groupFetchAllParticipating();
+    const lista = Object.values(g || {}).map((x) => ({ id: x.id, nome: x.subject || '' })).sort((a, b) => a.nome.localeCompare(b.nome));
+    await setStatus('grupos', JSON.stringify(lista));
+    log(`Grupos do robô: ${lista.length}.`);
+  } catch (e) { log('aviso: não leu os grupos:', e.message); }
 }
 
 async function fila() {
@@ -228,8 +239,10 @@ async function fila() {
     const pega = await api('PATCH', `robo_mensagens?id=eq.${m.id}&status=eq.pendente`, { status: 'enviando', tentativas: m.tentativas + 1 });
     if (!pega?.length) continue;
     try {
-      const fone = String(m.telefone).replace(/\D/g, '');
-      const [w] = await sock.onWhatsApp(fone);
+      // destino pode ser um grupo (id terminado em @g.us) ou um número
+      const grupo = /@g\.us$/.test(String(m.telefone).trim());
+      const fone = grupo ? String(m.telefone).trim() : String(m.telefone).replace(/\D/g, '');
+      const [w] = grupo ? [{ exists: true, jid: fone }] : await sock.onWhatsApp(fone);
       if (!w?.exists) { await patchMsg(m.id, { status: 'erro', erro: 'número sem WhatsApp' }); erros++; continue; }
       await sock.presenceSubscribe(w.jid).catch(() => {});
       await sock.sendPresenceUpdate('composing', w.jid).catch(() => {});
